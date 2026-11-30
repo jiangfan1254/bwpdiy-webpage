@@ -2205,6 +2205,7 @@ body.keyboard-open .font-warn{display:none!important}
   }
 
   // ---------- 卡图 ----------
+  let lastArtMetrics = null;
   async function buildArtworkLayer(card) {
     const layer = newCanvas(CARD, CARD);
     const ctx = layer.getContext('2d');
@@ -2232,16 +2233,28 @@ body.keyboard-open .font-warn{display:none!important}
     const rad0 = (Number(ref.rotate) || 0) * Math.PI / 180;
     const rotK = (Number(ref.rotate) || 0) % 360
       ? Math.abs(Math.cos(rad0)) + Math.abs(Math.sin(rad0)) : 1;
-    const cover = Math.max(CARD / sw, CARD / sh) * (Number(ref.scale) || 1) * rotK;
-    const rw = Math.max(1, Math.round(sw * cover)), rh = Math.max(1, Math.round(sh * cover));
-    // 居中锚点原来是 (rw-CARD)/2：图一放大就变成正数，从画布内部起画，
-    // 左边直接露白；偏移也是直接平移，右边/下边同样留空。正确应为 (CARD-rw)/2。
-    let left = Math.round((CARD - rw) / 2 - (Number(ref.offset_x) || 0));
-    let top = Math.round((CARD - rh) / 2 - (Number(ref.offset_y) || 0));
-    // 再把平移夹在「图始终盖住画布」的范围内；协战牌之前无论怎么调参，
-    // 卡图区都会露一块，蒙版缺口 + 这里露白是同一个现象的两半。
+    const offX = Number(ref.offset_x) || 0, offY = Number(ref.offset_y) || 0;
+    // V1.1 热修：原夹取把 left 锁在 [CARD-rw, 0]，可用偏移只有 ±(rw-CARD)/2；
+    // 默认 scale=1 的正方形卡图 rw=CARD，连 1px 都拖不动，超过阈值更是
+    // 完全没反应（用户反馈「水平垂直移动超出一定阈值还失灵」）。
+    // 现在按用户主动偏移补足最小可平移余量，图始终盖满画布，同时滑块在
+    // 整个 -512~512 范围内都有效。牌框在卡图之后绘制，不会溢出卡外。
+    let cover = Math.max(CARD / sw, CARD / sh) * (Number(ref.scale) || 1) * rotK;
+    let rw = Math.max(1, Math.round(sw * cover)), rh = Math.max(1, Math.round(sh * cover));
+    const needX = offX ? (CARD + 2 * Math.abs(offX)) / rw : 1;
+    const needY = offY ? (CARD + 2 * Math.abs(offY)) / rh : 1;
+    const grow = Math.max(1, needX, needY);
+    if (grow > 1) {
+      cover *= grow;
+      rw = Math.max(1, Math.round(sw * cover));
+      rh = Math.max(1, Math.round(sh * cover));
+    }
+    let left = Math.round((CARD - rw) / 2 - offX);
+    let top = Math.round((CARD - rh) / 2 - offY);
     if (rw >= CARD) left = Math.min(0, Math.max(CARD - rw, left));
     if (rh >= CARD) top = Math.min(0, Math.max(CARD - rh, top));
+    let hotspot = { rw: rw, rh: rh, left: left, top: top, offX: offX, offY: offY };
+    lastArtMetrics = hotspot;
     ctx.drawImage(source, left, top, rw, rh);
     return layer;
   }
@@ -2745,7 +2758,8 @@ body.keyboard-open .font-warn{display:none!important}
               factionSize: () => lastFactionDrawSize,
               mechBranch: () => lastMechBranch,
               summonParse: parseSummonStats,
-              summonInfo: () => lastMechSummon },
+              summonInfo: () => lastMechSummon,
+              artMetrics: () => lastArtMetrics },
     sampleArt: R.assets.sample_art
   };
 })();
@@ -2865,7 +2879,7 @@ body.keyboard-open .font-warn{display:none!important}
     return {
       faction: faction || '',
       faction_style: 2,
-      art: { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0 }
+      art: { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0, anchor: 'v2' }
     };
   }
 
@@ -3291,6 +3305,45 @@ body.keyboard-open .font-warn{display:none!important}
       '</div><p class="syntax-note">[[关键字]] 异色高亮（括号不绘制）· #xx 行内小图标 · 换行强制断行；插入后立即刷新卡面。</p></div>';
   }
 
+  // ---------- V1.1 热修：导入卡图规范化 ----------
+  // 锁定态是本机编辑保护，不该随 JSON 备份跨设备 / 跨版本继承；变换字段
+  // 统一收敛成有限数字并夹到滑块范围，避免 range 吸附出「读数与画面不符」。
+  const ART_NUM_RANGE = {
+    offset_x: [-512, 512, 0], offset_y: [-512, 512, 0],
+    scale: [0.5, 3, 1], rotate: [-180, 180, 0]
+  };
+  function normalizeArt(a, isDuo) {
+    if (!a || typeof a !== 'object') return false;
+    if (typeof a.src !== 'string') a.src = '';
+    for (const k of Object.keys(ART_NUM_RANGE)) {
+      const [lo, hi, d] = ART_NUM_RANGE[k];
+      let n = Number(a[k]);
+      if (!Number.isFinite(n)) n = d;
+      a[k] = Math.min(hi, Math.max(lo, n));
+    }
+    // V1.1 渲染口径就是 v2；打标记只影响将来导入 1.15 的判定，画面零变化。
+    if (!isDuo && !a.anchor) a.anchor = 'v2';
+    const wasLocked = !!a.locked;
+    if (wasLocked) delete a.locked;
+    return wasLocked;
+  }
+  function normalizeImportedArt(cards) {
+    let unlocked = 0;
+    (cards || []).forEach(c => {
+      if (!c || typeof c !== 'object') return;
+      if (!c._id) c._id = uid();          // 缺 id 的旧卡点开会落进空白编辑页
+      if (!c._art) c._art = { src: '', offset_x: 0, offset_y: 0, scale: 1,
+                              rotate: 0, anchor: 'v2' };
+      if (normalizeArt(c._art, false)) unlocked++;
+      (c._duo || []).forEach(s => {
+        if (!s) return;
+        if (!s.art) s.art = { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0 };
+        if (normalizeArt(s.art, true)) unlocked++;
+      });
+    });
+    return unlocked;
+  }
+
   // ---------- 存储 ----------
   function openDB() {
     return new Promise((res, rej) => {
@@ -3346,7 +3399,7 @@ body.keyboard-open .font-warn{display:none!important}
       level: type === '式神' ? 0 : 1,
       level_color: 'yellow', rarity: type === '式神' ? '' : 'R', frame_variant: 'norm',
       shikigami: '', special_type: '', version_date: '', footer: '',
-      _art: { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0 },
+      _art: { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0, anchor: 'v2' },
       layout: {}
     };
     if (type === '式神') { c.faction = '苍叶'; c.faction_style = 2; c.power = 3; c.health = 4; }
@@ -3364,7 +3417,7 @@ body.keyboard-open .font-warn{display:none!important}
   function sampleCards() {
     // R.assets.sample_art 现为 720×720 全透明 PNG（带 alpha 通道）占位图：
     // 六张默认示例卡与「载入示例卡组」都不再带示例插画，卡图槽位保留可随时上传替换。
-    const art = () => ({ src: R.assets.sample_art, offset_x: 0, offset_y: 0, scale: 1, rotate: 0 });
+    const art = () => ({ src: R.assets.sample_art, offset_x: 0, offset_y: 0, scale: 1, rotate: 0, anchor: 'v2' });
     return [
       { type: '式神', name: '山风', faction: '苍叶', power: 3, health: 4, level: 1,
         description: '倒计时3：发起一次攻击，本次战斗获得[[不屈]]。', _art: art() },
@@ -5040,7 +5093,8 @@ body.keyboard-open .font-warn{display:none!important}
       }
       if (e.target.id === 'artLock') {
         const c = card(); if (!c) return;
-        c._art = c._art || { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0 };
+        c._art = c._art || { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0, anchor: 'v2' };
+        if (!c._art.anchor) c._art.anchor = 'v2';
         c._art.locked = !c._art.locked;
         // 重建卡图面板以刷新禁用态，但保留当前滚动位置（避免「回弹到顶端」）
         const main = $('main'), keep = main.scrollTop;
@@ -5069,7 +5123,7 @@ body.keyboard-open .font-warn{display:none!important}
         const c = card(); if (!c) return;
         if (c._art && c._art.locked) { toast('卡图已锁定，先解锁再操作'); return; }
         const clear = e.target.id === 'artClear';
-        c._art = { src: clear ? '' : c._art.src, offset_x: 0, offset_y: 0, scale: 1, rotate: 0 };
+        c._art = { src: clear ? '' : c._art.src, offset_x: 0, offset_y: 0, scale: 1, rotate: 0, anchor: 'v2' };
         buildForm(); scheduleSave(); schedulePreview(); return;
       }
       const dm = /^duoClear([01])$/.exec(e.target.id || '');
@@ -5171,16 +5225,18 @@ body.keyboard-open .font-warn{display:none!important}
           const d = JSON.parse(fr.result);
           const cards = Array.isArray(d) ? d : (d.cards || (d.type ? [d] : []));
           if (!cards.length) { toast('文件中没有卡牌'); return; }
-          const p = proj();
+          const p = proj(), imported = [];
           for (const raw of cards) {
             const c = Object.assign(defaultCard(raw.type || '战斗'), raw, { _id: uid() });
-            if (!c._art) c._art = { src: '', offset_x: 0, offset_y: 0, scale: 1, rotate: 0 };
-            p.cards.push(c);
+            p.cards.push(c); imported.push(c);
           }
           if (d.mechs && d.mechs.length) for (const m of d.mechs) p.mechs.push(Object.assign(newMech(), m, { _id: uid() }));
+          const unlocked = normalizeImportedArt(imported);
           normalizeSampleArt();   // 旧备份里的示例插画 → 透明占位图
           state.curCard = p.cards[p.cards.length - cards.length]._id;
-          renderLibrary(); buildForm(); refreshPreview(); writeState(); toast('已导入 ' + cards.length + ' 张卡牌');
+          renderLibrary(); buildForm(); refreshPreview(); writeState();
+          toast('已导入 ' + cards.length + ' 张卡牌' +
+                (unlocked ? '；' + unlocked + ' 张锁定卡图已释放' : ''));
         } catch (e) { toast('JSON 解析失败：' + e.message); }
       };
       fr.readAsText(f);
@@ -5195,11 +5251,15 @@ body.keyboard-open .font-warn{display:none!important}
           if (!s.projects || !Array.isArray(s.projects)) throw new Error('不是有效的备份文件');
           if (!(await uiConfirm('导入将覆盖本机全部项目数据，继续？', '导入备份'))) return;
           state = s; state.curProject = state.projects[0].id;
+          const allImported = (state.projects || [])
+            .reduce((acc, p) => acc.concat(p.cards || []), []);
+          const unlocked = normalizeImportedArt(allImported);
           normalizeSampleArt();   // 旧备份里的示例插画 → 透明占位图
           if (!state.ui) state.ui = deep(DEFAULT_UI);
           applyTheme();
           state.curCard = null; state.curMech = null; state.tab = 'library';
-          setTab('library'); buildForm(); writeState(); toast('数据已恢复');
+          setTab('library'); buildForm(); writeState();
+          toast('数据已恢复' + (unlocked ? '；' + unlocked + ' 张锁定卡图已释放' : ''));
         } catch (e) { toast('导入失败：' + e.message); }
       };
       fr.readAsText(f);
@@ -5369,12 +5429,20 @@ body.keyboard-open .font-warn{display:none!important}
     });
     state.globalMechs = state.globalMechs.map(m => Object.assign(newMech(), m, { global: true }));
     const artMigrated = normalizeSampleArt();
+    // 本机旧卡补 v2 标记（渲染口径本就是 v2，画面不变），之后导出的备份
+    // 再导入 1.15 时不会被误判成旧口径。刻意不动 locked / 数值。
+    let anchorMigrated = false;
+    (state.projects || []).forEach(p => (p.cards || []).forEach(c => {
+      if (c && c._art && typeof c._art === 'object' && !c._art.anchor) {
+        c._art.anchor = 'v2'; anchorMigrated = true;
+      }
+    }));
     if (state.curMech && !mechById(state.curMech))
       state.curMech = (mechAll()[0] || {}).m ? mechAll()[0].m._id : null;
     bind();
     renderLibrary();
     setTab(state.tab || 'library');
-    if (!loaded || artMigrated) await writeState();
+    if (!loaded || artMigrated || anchorMigrated) await writeState();
   }
   // 编辑态控制：界面「展开全部」与自动化回归共用同一入口，避免两套逻辑
   if (window.BWP) {
