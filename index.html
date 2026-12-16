@@ -4051,21 +4051,93 @@ body.keyboard-open .font-warn{display:none!important}
       req.onerror = e => rej(e.target.error);
     });
   }
+  // ---------- 261215 存储自愈：读写对称 + 三层冗余 ----------
+  // 旧版缺陷：loadState 只在 IDB「打开抛错」时读 localStorage；IDB 能打开但
+  // 内容被浏览器按时效驱逐（best-effort 存储回收）时直接返回 null，boot 随即
+  // freshState 并把 6 张示例卡写回，把「暂时读不到」变成不可逆覆盖。
+  // 时效不在业务代码里，而在浏览器存储策略；代码要做的是别把驱逐放大成丢档。
+  const MIRROR_KEY = 'bwpdiy-mobile';
+  const BACKUP_KEY = 'main_backup';
+  let storageRecovered = false, storageLost = false;
+  const validState = s => !!(s && s.projects && s.projects.length);
+  function compactState(s) {
+    // localStorage 配额有限：卡图 base64 放不下时至少保住卡牌 / 机制结构。
+    try { return JSON.parse(JSON.stringify(s, (k, v) =>
+      (typeof v === 'string' && v.length > 4096 && v.indexOf('data:') === 0) ? '' : v)); }
+    catch (_) { return null; }
+  }
+  function readMirror() {
+    try { const s = JSON.parse(localStorage.getItem(MIRROR_KEY) || 'null');
+          return validState(s) ? s : null; } catch (_) { return null; }
+  }
+  async function readBackup() {
+    if (!db) return null;
+    try {
+      return await new Promise(res => {
+        let done = false;
+        const fin = v => { if (!done) { done = true; res(validState(v) ? v : null); } };
+        try {
+          const r = db.transaction('state', 'readonly').objectStore('state').get(BACKUP_KEY);
+          r.onsuccess = () => fin(r.result); r.onerror = () => fin(null);
+        } catch (_) { fin(null); }
+        setTimeout(() => fin(null), 1200);
+      });
+    } catch (_) { return null; }
+  }
+  async function mirrorState(payload) {
+    // 副层全部「尽力而为」，任何失败都不影响主写盘与界面状态。
+    try {
+      if (db) await new Promise(res => {
+        let done = false; const fin = () => { if (!done) { done = true; res(); } };
+        try {
+          const tx = db.transaction('state', 'readwrite');
+          tx.objectStore('state').put(payload, BACKUP_KEY);
+          tx.oncomplete = fin; tx.onerror = fin;
+        } catch (_) { fin(); }
+        setTimeout(fin, 1200);
+      });
+    } catch (_) {}
+    try { localStorage.setItem(MIRROR_KEY, JSON.stringify(payload)); }
+    catch (_) { const c = compactState(payload); if (c) {
+      try { localStorage.setItem(MIRROR_KEY, JSON.stringify(c)); } catch (_) {} } }
+  }
+  function usageTrace() {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k === 'bwpdiy-diag-v1-dev' || k === MIRROR_KEY
+                  || k.indexOf('bwpdiy_announce') === 0 || k === LOG_KEY)) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
   async function loadState() {
+    // 申请持久化存储：显著降低被浏览器按时间 / 存储压力驱逐的概率。
+    try { if (navigator.storage && navigator.storage.persist)
+            navigator.storage.persist().catch(() => {}); } catch (_) {}
+    let main = null;
     try {
       db = await openDB();
-      return await new Promise((res, rej) => {
+      main = await new Promise((res, rej) => {
         const tx = db.transaction('state', 'readonly');
         const r = tx.objectStore('state').get('main');
         r.onsuccess = () => res(r.result || null);
         r.onerror = () => rej(r.error);
       });
-    } catch (e) {
-      try { return JSON.parse(localStorage.getItem('bwpdiy-mobile') || 'null'); } catch (_) { return null; }
-    }
+    } catch (_) { db = null; }
+    if (validState(main)) return main;
+    const bk = await readBackup();
+    if (validState(bk)) { storageRecovered = true; return bk; }
+    const m = readMirror();
+    if (validState(m)) { storageRecovered = true; return m; }
+    // 三层全空但有本页使用痕迹 → 判为疑似被清理，绝不当成全新安装。
+    storageLost = usageTrace();
+    return null;
   }
   async function writeState() {
+    if (storageLost) { setStatus('存储读取失败', true); return; }  // 冻结写盘，等导入备份
     const payload = state;
+    let ok = false;
     try {
       if (!db) throw new Error('no idb');
       await new Promise((res, rej) => {
@@ -4073,11 +4145,12 @@ body.keyboard-open .font-warn{display:none!important}
         tx.objectStore('state').put(payload, 'main');
         tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error);
       });
+      ok = true;
     } catch (e) {
-      try { localStorage.setItem('bwpdiy-mobile', JSON.stringify(payload)); }
-      catch (_) { setStatus('存储失败', true); return; }
+      try { localStorage.setItem(MIRROR_KEY, JSON.stringify(payload)); ok = true; }
+      catch (_) { setStatus('存储失败', true); toast('保存失败：浏览器存储不可用，请先导出备份'); return; }
     }
-    setStatus('已保存');
+    if (ok) { await mirrorState(payload); setStatus('已保存'); }
   }
   function scheduleSave(delay) {
     clearTimeout(saveTimer);
@@ -6211,6 +6284,7 @@ body.keyboard-open .font-warn{display:none!important}
           const mig = migrateState(mini, { origin: 'import' });
           normalizeSampleArt();   // 旧备份里的示例插画 → 透明占位图
           state.curCard = p.cards[p.cards.length - cards.length]._id;
+          storageLost = false;   // 导入备份即视为已确认恢复，解除写盘冻结
           renderLibrary(); buildForm(); refreshPreview(); writeState();
           toast('已导入 ' + cards.length + ' 张卡牌' +
                 (mig.locked ? '；' + mig.locked + ' 张锁定卡图已释放' : '') +
@@ -6235,6 +6309,7 @@ body.keyboard-open .font-warn{display:none!important}
           if (!state.ui) state.ui = deep(DEFAULT_UI);
           applyTheme();
           state.curCard = null; state.curMech = null; state.tab = 'library';
+          storageLost = false;   // 导入备份即视为已确认恢复，解除写盘冻结
           setTab('library'); buildForm(); writeState();
           toast('数据已恢复' +
                 (mig.locked ? '；' + mig.locked + ' 张锁定卡图已释放' : '') +
@@ -6389,7 +6464,16 @@ body.keyboard-open .font-warn{display:none!important}
   }
   async function boot() {
     const loaded = await loadState();
-    state = loaded && loaded.projects && loaded.projects.length ? loaded : freshState();
+    if (storageLost) {
+      // 疑似被浏览器清理：给空项目而不是 6 张示例卡，且不自动写盘。
+      state = { schemaVersion: DATA_VERSION, projects: [newProject('我的 DIY 卡组')],
+                curProject: null, curCard: null, curMech: null, tab: 'library',
+                ui: deep(DEFAULT_UI), globalMechs: [], mechScope: {} };
+      state.curProject = state.projects[0].id;
+      setStatus('存储读取失败', true);
+    } else {
+      state = loaded && loaded.projects && loaded.projects.length ? loaded : freshState();
+    }
     // 启动即做「旧版本 → 新版本」自动兼容：无版本号按 v1，逐级升到 v3。
     // origin='boot' 保留用户本机主动设置的卡图锁定，只迁移数据格式。
     const mig = migrateState(state, { origin: 'boot' });
@@ -6418,7 +6502,11 @@ body.keyboard-open .font-warn{display:none!important}
     bind();
     renderLibrary();
     setTab(state.tab || 'library');
-    if (!loaded || artMigrated || mig.changed) await writeState();
+    if (storageLost) {
+      toast('本机数据读取失败：已暂停自动写盘，请勿清理站点数据；如有 JSON 备份可导入恢复');
+    } else if (!loaded || storageRecovered || artMigrated || mig.changed) {
+      await writeState();   // 从副层恢复后回写主层
+    }
     if (mig.steps.length) {
       setStatus('已自动兼容旧版数据 v' + mig.from + ' → v' + mig.to);
       console.info('[BWP] 数据迁移 v' + mig.from + ' → v' + mig.to,
