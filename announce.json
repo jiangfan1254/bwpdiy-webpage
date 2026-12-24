@@ -1,13 +1,13 @@
 {
   "schema": "bwpdiy-announce-config",
   "version": 1,
-  "updatedAt": "2026-12-24",
+  "updatedAt": "2026-12-20",
   "items": [
     {
       "id": "v12-261224",
       "group": "update",
       "title": "百闻牌DIY-V1.2更新公告",
-      "publishedAt": "2026-12-24T13:02:30+08:00",
+      "publishedAt": "2026-12-24T02:00:05+08:00",
       "lines": [
         "#本次更新内容",
         "-新建机制改为默认全局机制；若要修改为非全局时，必须绑定所属项目与所属式神，未绑定的机制单独列为「未绑定」分组。",
@@ -36,6 +36,47 @@
         "-存储优化，改为三层冗余（主层、副层、本地镜像）并申请持久化。",
         "-第N次优化了式神卡的派系图标以及机制框位置。",
         "-修复新时代的圣诞老人，不会帮牌牌玩家实现梦想的问题。"
-        
-        
+      ]
+    },
+    {
+      "id": "event-1210",
+      "group": "event",
+      "title": "【12月DIY比赛】时之隙",
+      "publishedAt": "2026-12-10T00:00:00+08:00",
+      "pinDays": 3,
+      "lines": []
+    }
+  ],
+  "tokens": {
+    "links": {
+      "BWPRO": {
+        "text": "百闻Pro模拟器(pc端)",
+        "href": "https://github.com/Varisox137/BWPro/releases/latest"
+      },
+      "BWPDIY": {
+        "text": "原项目 BWPDIY 仓库",
+        "href": "https://github.com/Varisox137/BWPDIY"
+      },
+      "BAIWEN": {
+        "text": "百闻牌DIY作品上传",
+        "href": "https://fansuo.cc.cd/baiwen"
+      },
+      "WEBPAGE": {
+        "text": "BWPDIY 移动端在线版",
+        "href": "https://jiangfan1254.github.io/bwpdiy-webpage/"
+      }
+    },
+    "images": {
+      "SHIXI": {
+        "src": "builtin:SHIXI",
+        "alt": "时之隙机制说明",
+        "caption": "全新机制【时之隙】"
+      },
+      "QQQR": {
+        "src": "builtin:QQQR",
+        "alt": "轮隙栖时讨论处 QQ 群二维码",
+        "caption": "扫一扫二维码，加入群聊"
+      }
+    }
+  }
 }
